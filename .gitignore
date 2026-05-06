@@ -1,2 +1,4 @@
 *.sw[op]
 codex-run
+vendor/
+.phpunit.cache/

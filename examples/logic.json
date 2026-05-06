@@ -1,0 +1,13 @@
+{
+  "create_order": {
+    "t": "fn",
+    "p": ["user_id:i", "total:f"],
+    "ret": "arr",
+    "deps": ["db"],
+    "logic": [
+      "??:user_id>0:{'err':'bad_user'}",
+      "order = db.i('orders', {'user_id':user_id,'total':total})",
+      "ret:order"
+    ]
+  }
+}
