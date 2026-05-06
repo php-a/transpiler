@@ -6,9 +6,6 @@ namespace PhpA\Compiler;
 
 final class ExpressionCompiler
 {
-    /** @var list<string> */
-    private const RESERVED = ['true', 'false', 'null'];
-
     /**
      * @param list<string> $variables
      * @param list<string> $dependencies
@@ -20,299 +17,333 @@ final class ExpressionCompiler
             throw new CompilerException('Expression cannot be empty.');
         }
 
-        $expression = $this->compileObjects($expression, $variables, $dependencies);
-        $segments = $this->splitStringLiterals($expression);
+        $tokens = (new ExpressionTokenizer())->tokenize($expression);
+        $parser = new ExpressionParser($tokens, $variables, $dependencies);
 
-        foreach ($segments as $index => $segment) {
-            if ($segment['quoted']) {
-                continue;
-            }
-
-            $code = $segment['text'];
-            $code = $this->compileDependencyCalls($code, $dependencies);
-            $code = $this->compileVariables($code, $variables);
-            $segments[$index]['text'] = $code;
-        }
-
-        return implode('', array_column($segments, 'text'));
+        return $parser->parse();
     }
+}
 
+final class ExpressionTokenizer
+{
     /**
-     * @return list<array{quoted: bool, text: string}>
+     * @return list<ExpressionToken>
      */
-    private function splitStringLiterals(string $expression): array
+    public function tokenize(string $expression): array
     {
-        $segments = [];
-        $buffer = '';
-        $inQuote = null;
-        $escaped = false;
-
+        $tokens = [];
         $length = strlen($expression);
-        for ($i = 0; $i < $length; $i++) {
+
+        for ($i = 0; $i < $length;) {
             $char = $expression[$i];
 
-            if ($inQuote !== null) {
-                $buffer .= $char;
-                if ($escaped) {
-                    $escaped = false;
-                    continue;
-                }
-                if ($char === '\\') {
-                    $escaped = true;
-                    continue;
-                }
-                if ($char === $inQuote) {
-                    $segments[] = ['quoted' => true, 'text' => $buffer];
-                    $buffer = '';
-                    $inQuote = null;
-                }
+            if (ctype_space($char)) {
+                $i++;
                 continue;
             }
 
             if ($char === '\'' || $char === '"') {
-                if ($buffer !== '') {
-                    $segments[] = ['quoted' => false, 'text' => $buffer];
-                    $buffer = '';
-                }
-                $buffer = $char;
-                $inQuote = $char;
+                [$value, $i] = $this->readString($expression, $i);
+                $tokens[] = new ExpressionToken('string', $value);
                 continue;
             }
 
-            $buffer .= $char;
+            if (ctype_alpha($char) || $char === '_') {
+                [$value, $i] = $this->readIdentifier($expression, $i);
+                $tokens[] = new ExpressionToken('identifier', $value);
+                continue;
+            }
+
+            if (ctype_digit($char)) {
+                [$value, $i] = $this->readNumber($expression, $i);
+                $tokens[] = new ExpressionToken('number', $value);
+                continue;
+            }
+
+            $three = substr($expression, $i, 3);
+            if ($three === '===' || $three === '!==') {
+                $tokens[] = new ExpressionToken('operator', $three);
+                $i += 3;
+                continue;
+            }
+
+            $two = substr($expression, $i, 2);
+            if (in_array($two, ['>=', '<=', '==', '!='], true)) {
+                $tokens[] = new ExpressionToken('operator', $two);
+                $i += 2;
+                continue;
+            }
+
+            if (in_array($char, ['>', '<'], true)) {
+                $tokens[] = new ExpressionToken('operator', $char);
+                $i++;
+                continue;
+            }
+
+            if (in_array($char, ['{', '}', '(', ')', ',', ':', '.'], true)) {
+                $tokens[] = new ExpressionToken($char, $char);
+                $i++;
+                continue;
+            }
+
+            throw new CompilerException("Unsupported expression character '{$char}'.");
         }
 
-        if ($inQuote !== null) {
-            throw new CompilerException('Unterminated string literal.');
-        }
+        $tokens[] = new ExpressionToken('eof', '');
 
-        if ($buffer !== '') {
-            $segments[] = ['quoted' => false, 'text' => $buffer];
-        }
-
-        return $segments;
+        return $tokens;
     }
 
     /**
-     * @param list<string> $variables
-     * @param list<string> $dependencies
+     * @return array{0: string, 1: int}
      */
-    private function compileObjects(string $code, array $variables, array $dependencies): string
+    private function readString(string $expression, int $offset): array
     {
-        while (($start = $this->findFirstOpeningBrace($code)) !== null) {
-            $end = $this->findMatchingBrace($code, $start);
-            if ($end === null) {
-                throw new CompilerException('Unmatched object literal brace.');
-            }
-
-            $inner = substr($code, $start + 1, $end - $start - 1);
-            $array = $this->compileObjectLiteral($inner, $variables, $dependencies);
-            $code = substr($code, 0, $start) . $array . substr($code, $end + 1);
-        }
-
-        return $code;
-    }
-
-    private function findFirstOpeningBrace(string $code): ?int
-    {
-        $quote = null;
+        $quote = $expression[$offset];
+        $value = $quote;
         $escaped = false;
-        $length = strlen($code);
+        $length = strlen($expression);
 
-        for ($i = 0; $i < $length; $i++) {
-            $char = $code[$i];
+        for ($i = $offset + 1; $i < $length; $i++) {
+            $char = $expression[$i];
+            $value .= $char;
 
-            if ($quote !== null) {
-                if ($escaped) {
-                    $escaped = false;
-                } elseif ($char === '\\') {
-                    $escaped = true;
-                } elseif ($char === $quote) {
-                    $quote = null;
-                }
+            if ($escaped) {
+                $escaped = false;
                 continue;
             }
 
-            if ($char === '\'' || $char === '"') {
-                $quote = $char;
+            if ($char === '\\') {
+                $escaped = true;
                 continue;
             }
 
-            if ($char === '{') {
-                return $i;
+            if ($char === $quote) {
+                return [$value, $i + 1];
             }
         }
 
-        if ($quote !== null) {
-            throw new CompilerException('Unterminated string literal.');
-        }
-
-        return null;
-    }
-
-    private function findMatchingBrace(string $code, int $start): ?int
-    {
-        $depth = 0;
-        $quote = null;
-        $escaped = false;
-        $length = strlen($code);
-        for ($i = $start; $i < $length; $i++) {
-            $char = $code[$i];
-
-            if ($quote !== null) {
-                if ($escaped) {
-                    $escaped = false;
-                } elseif ($char === '\\') {
-                    $escaped = true;
-                } elseif ($char === $quote) {
-                    $quote = null;
-                }
-                continue;
-            }
-
-            if ($char === '\'' || $char === '"') {
-                $quote = $char;
-                continue;
-            }
-
-            if ($char === '{') {
-                $depth++;
-            } elseif ($char === '}') {
-                $depth--;
-                if ($depth === 0) {
-                    return $i;
-                }
-            }
-        }
-
-        return null;
+        throw new CompilerException('Unterminated string literal.');
     }
 
     /**
+     * @return array{0: string, 1: int}
+     */
+    private function readIdentifier(string $expression, int $offset): array
+    {
+        $length = strlen($expression);
+        $i = $offset;
+
+        while ($i < $length && (ctype_alnum($expression[$i]) || $expression[$i] === '_')) {
+            $i++;
+        }
+
+        return [substr($expression, $offset, $i - $offset), $i];
+    }
+
+    /**
+     * @return array{0: string, 1: int}
+     */
+    private function readNumber(string $expression, int $offset): array
+    {
+        $length = strlen($expression);
+        $i = $offset;
+
+        while ($i < $length && ctype_digit($expression[$i])) {
+            $i++;
+        }
+
+        if ($i < $length && $expression[$i] === '.') {
+            $i++;
+            if ($i >= $length || !ctype_digit($expression[$i])) {
+                throw new CompilerException('Invalid number literal.');
+            }
+
+            while ($i < $length && ctype_digit($expression[$i])) {
+                $i++;
+            }
+        }
+
+        return [substr($expression, $offset, $i - $offset), $i];
+    }
+}
+
+final class ExpressionParser
+{
+    /** @var array<string, string> */
+    private const DEPENDENCY_METHODS = [
+        'i' => 'insert',
+        'f' => 'find',
+        'u' => 'update',
+    ];
+
+    /** @var list<string> */
+    private const LITERALS = ['true', 'false', 'null'];
+
+    private int $position = 0;
+
+    /**
+     * @param list<ExpressionToken> $tokens
      * @param list<string> $variables
      * @param list<string> $dependencies
      */
-    private function compileObjectLiteral(string $inner, array $variables, array $dependencies): string
+    public function __construct(
+        private readonly array $tokens,
+        private readonly array $variables,
+        private readonly array $dependencies
+    ) {
+    }
+
+    public function parse(): string
     {
-        if (trim($inner) === '') {
-            return '[]';
+        $expression = $this->parseExpression();
+        $this->expect('eof');
+
+        return $expression;
+    }
+
+    private function parseExpression(): string
+    {
+        $left = $this->parsePrimary();
+
+        if ($this->peek()->type === 'operator') {
+            $operator = $this->consume()->value;
+            $right = $this->parsePrimary();
+
+            return $left . $operator . $right;
         }
 
-        $pairs = [];
-        foreach ($this->splitTopLevel($inner, ',') as $pair) {
-            $parts = $this->splitTopLevel($pair, ':');
-            if (count($parts) !== 2) {
-                throw new CompilerException("Invalid object literal entry '{$pair}'.");
-            }
+        return $left;
+    }
 
-            $key = trim($parts[0]);
-            if (!preg_match('/^([\'"])[a-zA-Z_][a-zA-Z0-9_]*\1$/', $key)) {
-                throw new CompilerException("Object literal keys must be quoted identifiers: {$key}");
-            }
+    private function parsePrimary(): string
+    {
+        $token = $this->peek();
 
-            $value = $this->compile(trim($parts[1]), $variables, $dependencies);
-            $pairs[] = "{$key} => {$value}";
+        if ($token->type === 'string' || $token->type === 'number') {
+            return $this->consume()->value;
         }
 
-        return '[' . implode(', ', $pairs) . ']';
+        if ($token->type === 'identifier') {
+            return $this->parseIdentifier();
+        }
+
+        if ($token->type === '{') {
+            return $this->parseObjectLiteral();
+        }
+
+        throw new CompilerException("Unexpected token '{$token->value}' in expression.");
+    }
+
+    private function parseIdentifier(): string
+    {
+        $identifier = $this->expect('identifier')->value;
+
+        if ($this->match('.')) {
+            $method = $this->expect('identifier')->value;
+            $this->expect('(');
+            $args = $this->parseArgumentList();
+            $this->expect(')');
+
+            if (!in_array($identifier, $this->dependencies, true) || !isset(self::DEPENDENCY_METHODS[$method])) {
+                throw new CompilerException("Unsupported dependency call '{$identifier}.{$method}'.");
+            }
+
+            return '$this->' . $identifier . '->' . self::DEPENDENCY_METHODS[$method] . '(' . implode(', ', $args) . ')';
+        }
+
+        $lower = strtolower($identifier);
+        if (in_array($lower, self::LITERALS, true)) {
+            return $lower;
+        }
+
+        if (in_array($identifier, $this->variables, true)) {
+            return '$' . $identifier;
+        }
+
+        throw new CompilerException("Unsupported bare identifier '{$identifier}'.");
     }
 
     /**
      * @return list<string>
      */
-    private function splitTopLevel(string $text, string $separator): array
+    private function parseArgumentList(): array
     {
-        $parts = [];
-        $buffer = '';
-        $depth = 0;
-        $quote = null;
-        $escaped = false;
-        $length = strlen($text);
-
-        for ($i = 0; $i < $length; $i++) {
-            $char = $text[$i];
-
-            if ($quote !== null) {
-                $buffer .= $char;
-                if ($escaped) {
-                    $escaped = false;
-                } elseif ($char === '\\') {
-                    $escaped = true;
-                } elseif ($char === $quote) {
-                    $quote = null;
-                }
-                continue;
-            }
-
-            if ($char === '\'' || $char === '"') {
-                $quote = $char;
-                $buffer .= $char;
-                continue;
-            }
-
-            if ($char === '(' || $char === '[' || $char === '{') {
-                $depth++;
-            } elseif ($char === ')' || $char === ']' || $char === '}') {
-                $depth--;
-            }
-
-            if ($char === $separator && $depth === 0) {
-                $parts[] = trim($buffer);
-                $buffer = '';
-                continue;
-            }
-
-            $buffer .= $char;
+        if ($this->peek()->type === ')') {
+            return [];
         }
 
-        if ($quote !== null || $depth !== 0) {
-            throw new CompilerException('Unbalanced expression syntax.');
-        }
+        $args = [];
+        do {
+            $args[] = $this->parseExpression();
+        } while ($this->match(','));
 
-        $parts[] = trim($buffer);
-
-        return $parts;
+        return $args;
     }
 
-    /**
-     * @param list<string> $dependencies
-     */
-    private function compileDependencyCalls(string $code, array $dependencies): string
+    private function parseObjectLiteral(): string
     {
-        $methods = ['i' => 'insert', 'f' => 'find', 'u' => 'update'];
-        foreach ($dependencies as $dependency) {
-            foreach ($methods as $short => $method) {
-                $code = preg_replace(
-                    '/(?<![a-zA-Z0-9_$])' . preg_quote($dependency, '/') . '\.' . $short . '\s*\(/',
-                    '$this->' . $dependency . '->' . $method . '(',
-                    $code
-                ) ?? $code;
+        $this->expect('{');
+
+        if ($this->match('}')) {
+            return '[]';
+        }
+
+        $pairs = [];
+        do {
+            $key = $this->expect('string')->value;
+            if (!preg_match('/^([\'"])[a-zA-Z_][a-zA-Z0-9_]*\1$/', $key)) {
+                throw new CompilerException("Object literal keys must be quoted identifiers: {$key}");
             }
-        }
 
-        if (preg_match('/(?<![a-zA-Z0-9_$])([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/', $code, $matches)) {
-            throw new CompilerException("Unsupported dependency call '{$matches[1]}.{$matches[2]}'.");
-        }
+            $this->expect(':');
+            $pairs[] = $key . ' => ' . $this->parseExpression();
+        } while ($this->match(','));
 
-        return $code;
+        $this->expect('}');
+
+        return '[' . implode(', ', $pairs) . ']';
     }
 
-    /**
-     * @param list<string> $variables
-     */
-    private function compileVariables(string $code, array $variables): string
+    private function match(string $type): bool
     {
-        foreach ($variables as $variable) {
-            $code = preg_replace('/(?<![a-zA-Z0-9_$>\-])\b' . preg_quote($variable, '/') . '\b(?![a-zA-Z0-9_])/', '$' . $variable, $code) ?? $code;
+        if ($this->peek()->type !== $type) {
+            return false;
         }
 
-        if (preg_match('/(?<![\$>\'\"])\b([a-zA-Z_][a-zA-Z0-9_]*)\b/', $code, $matches)) {
-            $word = $matches[1];
-            if (!in_array(strtolower($word), self::RESERVED, true) && !in_array($word, $variables, true)) {
-                throw new CompilerException("Unsupported bare identifier '{$word}'.");
-            }
+        $this->position++;
+
+        return true;
+    }
+
+    private function expect(string $type): ExpressionToken
+    {
+        $token = $this->peek();
+        if ($token->type !== $type) {
+            throw new CompilerException("Expected token '{$type}', got '{$token->value}'.");
         }
 
-        return $code;
+        $this->position++;
+
+        return $token;
+    }
+
+    private function consume(): ExpressionToken
+    {
+        return $this->tokens[$this->position++];
+    }
+
+    private function peek(): ExpressionToken
+    {
+        return $this->tokens[$this->position];
+    }
+}
+
+final class ExpressionToken
+{
+    public function __construct(
+        public readonly string $type,
+        public readonly string $value
+    ) {
     }
 }
